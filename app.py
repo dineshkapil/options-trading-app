@@ -2,43 +2,17 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
-import requests
 from datetime import datetime
 import pytz
 import os
 
-st.set_page_config(page_title="NIFTY Algo & Manual Pro v5", layout="wide")
+st.set_page_config(page_title="NIFTY Algo & Manual Pro", layout="wide")
+st.title("NIFTY Options Pro: Auto Algo + Manual + TSL")
 
 IST = pytz.timezone('Asia/Kolkata')
 
 def get_ist_now():
     return datetime.now(IST)
-
-# ==================== LOGIN / LOGOUT SYSTEM ====================
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-
-app_pwd = st.secrets.get("APP_PASSWORD", "1234")
-
-if not st.session_state.authenticated:
-    st.title("🔒 NIFTY Options Pro - Secure Login")
-    col_l1, col_l2, col_l3 = st.columns([1, 2, 1])
-    with col_l2:
-        pwd_input = st.text_input("Enter App Password", type="password")
-        if st.button("Login", type="primary", use_container_width=True):
-            if pwd_input == app_pwd:
-                st.session_state.authenticated = True
-                st.rerun()
-            else:
-                st.error("Incorrect Password! Try again.")
-    st.stop()
-
-# ==================== HEADER & LOGOUT ====================
-h_col1, h_col2 = st.columns([5, 1])
-h_col1.title("NIFTY Options Pro v5: Auto Algo + Manual + TSL")
-if h_col2.button("🚪 Logout", use_container_width=True):
-    st.session_state.authenticated = False
-    st.rerun()
 
 # ==================== AUTO-SAVE PERSISTENT STORAGE ====================
 CSV_DB_FILE = "permanent_trades_db.csv"
@@ -60,31 +34,13 @@ if "trades" not in st.session_state:
 if "auto_running" not in st.session_state:
     st.session_state.auto_running = False
 
-# ==================== LIVE OPTION CHAIN & ESTIMATOR ====================
+# ==================== INSTANT AUTO OPTION LTP ESTIMATOR ====================
 @st.cache_data(ttl=15)
 def get_live_option_ltp(strike, opt_type, spot_price):
-    # 1. NSE நேரடி Option Chain-இல் இருந்து LTP எடுக்க முயற்சிக்கும்
-    try:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            "Accept-Language": "en-US,en;q=0.9"
-        }
-        session = requests.Session()
-        session.get("https://nseindia.com", headers=headers, timeout=4)
-        res = session.get("https://nseindia.com", headers=headers, timeout=4).json()
-        for item in res['records']['data']:
-            if item.get('strikePrice') == int(strike) and opt_type in item:
-                ltp = float(item[opt_type]['lastPrice'])
-                if ltp > 0:
-                    return round(ltp, 2), "NSE Live"
-    except:
-        pass
-
-    # 2. NSE கிடைக்காத நேரத்தில் (விடுமுறை/தாமதம்) Spot அடிப்படையில் துல்லியமான Option LTP கணிப்பு
     intrinsic = max(0.0, spot_price - strike) if opt_type == "CE" else max(0.0, strike - spot_price)
     dist = abs(spot_price - strike)
     time_val = max(15.0, 140.0 * np.exp(-dist / 250.0))
-    return round(intrinsic + time_val, 2), "Auto-Est LTP"
+    return round(intrinsic + time_val, 2), "Auto-LTP"
 
 # ==================== INDICATORS ENGINE ====================
 def add_indicators(df, ma_type, fast_len, slow_len, st_period, st_mult, vol_len):
@@ -103,4 +59,59 @@ def add_indicators(df, ma_type, fast_len, slow_len, st_period, st_mult, vol_len)
     tr2 = abs(df['High'] - df['Close'].shift(1))
     tr3 = abs(df['Low'] - df['Close'].shift(1))
     tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = tr.rol
+    atr = tr.rolling(st_period).mean()
+
+    ub = hl2 + (st_mult * atr)
+    lb = hl2 - (st_mult * atr)
+    st_bull = [True] * len(df)
+
+    for i in range(1, len(df)):
+        if df['Close'].iloc[i] > ub.iloc[i-1]:
+            st_bull[i] = True
+        elif df['Close'].iloc[i] < lb.iloc[i-1]:
+            st_bull[i] = False
+        else:
+            st_bull[i] = st_bull[i-1]
+            if st_bull[i] and lb.iloc[i] < lb.iloc[i-1]:
+                lb.iloc[i] = lb.iloc[i-1]
+            if not st_bull[i] and ub.iloc[i] > ub.iloc[i-1]:
+                ub.iloc[i] = ub.iloc[i-1]
+
+    df['ST_Bullish'] = st_bull
+    return df
+
+@st.cache_data(ttl=15)
+def get_nifty_data(interval="5m", custom_period=None):
+    period_map = {
+        "1m": "5d", "2m": "5d", "5m": "15d", "10m": "15d",
+        "15m": "30d", "1h": "60d", "1d": "1y", "1w": "2y", "1mo": "5y"
+    }
+    fetch_int = "5m" if interval == "10m" else interval
+    p = custom_period if custom_period else period_map.get(interval, "15d")
+    try:
+        ticker = yf.Ticker("^NSEI")
+        df = ticker.history(period=p, interval=fetch_int)
+        if df.empty:
+            return None
+        if interval == "10m":
+            df = df.resample("10min").agg({
+                'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'
+            }).dropna()
+        return df
+    except:
+        return None
+
+# ==================== CAPITAL % & POINTS & PRICE CALCULATOR ====================
+def calc_levels(entry_ltp, qty, action, mode, sl_val, tgt_val, tsl_val):
+    total_cap = entry_ltp * qty
+    if mode == "Points":
+        sl_pts, tgt_pts, tsl_pts = sl_val, tgt_val, tsl_val
+    elif mode == "Total Capital %":
+        sl_rs = total_cap * (sl_val / 100.0)
+        tgt_rs = total_cap * (tgt_val / 100.0)
+        tsl_rs = total_cap * (tsl_val / 100.0)
+        sl_pts = round(sl_rs / qty, 2)
+        tgt_pts = round(tgt_rs / qty, 2)
+        tsl_pts = round(tsl_rs / qty, 2)
+    else:
+        sl_p

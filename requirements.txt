@@ -1,4 +1,4 @@
-streamlit>=.37.0
+streamlit
 yfinance
 pandas
 pytz

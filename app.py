@@ -423,3 +423,5 @@ with tab3:
                         final_pts = -sl_opt
                         reason = "Candle SL Hit"
                     elif best_opt_pts >= tgt_opt:
+                        final_pts = tgt_opt
+                        reason = "Candle Target Hit"

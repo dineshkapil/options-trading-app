@@ -116,4 +116,8 @@ def calc_risk(ltp, qty, act, mode, sl_v, tgt_v, tsl_v):
         tp = round(abs(float(tgt_v) - float(ltp)), 2)
         tsp = round(float(tsl_v), 2)
 
-    if mode == "Option price":
+    if mode == "Option Price":
+        sl_pr, tgt_pr = round(float(sl_v), 2), round(float(tgt_v), 2)
+    else:
+        sl_pr = round(max(0.5, ltp - sp), 2) if act == "BUY" else round(ltp + sp, 2)
+        tgt_pr = round(ltp + tp, 2) if act == "BUY" else round(max(0.5, ltp - tp), 2)

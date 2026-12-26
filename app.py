@@ -116,4 +116,4 @@ def calc_risk(ltp, qty, act, mode, sl_v, tgt_v, tsl_v):
         tp = round(abs(float(tgt_v) - float(ltp)), 2)
         tsp = round(float(tsl_v), 2)
 
-    if mode == "Option
+    if mode == "Option price":

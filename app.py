@@ -89,7 +89,8 @@ def fetch_data(tf="5m", period="15d", live_try=False):
                     df.columns = df.columns.get_level_values(0)
                 if tf == "10m":
                     df = df.resample("10min").agg({
-                        'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'
+                        'Open': 'first', 'High': 'max', 'Low': 'min',
+                        'Close': 'last', 'Volume': 'sum'
                     }).dropna()
                 return df, "Live Yahoo Data"
         except Exception:
@@ -106,7 +107,9 @@ def fetch_data(tf="5m", period="15d", live_try=False):
 def calc_risk(ltp, qty, act, mode, sl_v, tgt_v, tsl_v):
     cap = float(ltp) * int(qty)
     if mode == "Points":
-        sp, tp, tsp = float(sl_v), float(tgt_v), float(tsl_v)
+        sp = float(sl_v)
+        tp = float(tgt_v)
+        tsp = float(tsl_v)
     elif mode == "Total Capital %":
         sp = round((cap * float(sl_v) / 100.0) / qty, 2)
         tp = round((cap * float(tgt_v) / 100.0) / qty, 2)
@@ -114,10 +117,4 @@ def calc_risk(ltp, qty, act, mode, sl_v, tgt_v, tsl_v):
     else:
         sp = round(abs(float(ltp) - float(sl_v)), 2)
         tp = round(abs(float(tgt_v) - float(ltp)), 2)
-        tsp = round(float(tsl_v), 2)
-
-    if mode == "Option Price":
-        sl_pr, tgt_pr = round(float(sl_v), 2), round(float(tgt_v), 2)
-    else:
-        sl_pr = round(max(0.5, ltp - sp), 2) if act == "BUY" else round(ltp + sp, 2)
-        tgt_pr = round(ltp + tp, 2) if act == "BUY" else round(max(0.5, ltp - tp), 2)
+        tsp = round(

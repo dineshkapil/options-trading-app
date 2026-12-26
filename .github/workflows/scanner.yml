@@ -1,0 +1,27 @@
+name: NIFTY 24x7 Background Scanner
+
+on:
+  schedule:
+    - cron: '*/5 3-9 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install yfinance pandas pytz
+      - run: python scanner.py
+      - name: Auto-Save Trade to Repo
+        run: |
+          git config user.name "AlgoBot"
+          git config user.email "bot@github.com"
+          git add permanent_trades_db.csv || true
+          git commit -m "Auto-saved background trade" || exit 0
+          git push

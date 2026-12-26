@@ -14,102 +14,106 @@ IST = pytz.timezone('Asia/Kolkata')
 def get_ist_now():
     return datetime.now(IST)
 
-CSV_DB_FILE = "permanent_trades_db.csv"
+CSV_DB = "permanent_trades_db.csv"
 
 def load_trades():
-    if os.path.exists(CSV_DB_FILE):
+    if os.path.exists(CSV_DB):
         try:
-            return pd.read_csv(CSV_DB_FILE).to_dict('records')
+            return pd.read_csv(CSV_DB).to_dict('records')
         except Exception:
             return []
     return []
 
-def save_trades(trades_list):
+def save_trades(t_list):
     try:
-        if trades_list:
-            pd.DataFrame(trades_list).to_csv(CSV_DB_FILE, index=False)
-        elif os.path.exists(CSV_DB_FILE):
-            os.remove(CSV_DB_FILE)
+        if t_list:
+            pd.DataFrame(t_list).to_csv(CSV_DB, index=False)
+        elif os.path.exists(CSV_DB):
+            os.remove(CSV_DB)
     except Exception:
         pass
 
 if "trades" not in st.session_state:
     st.session_state.trades = load_trades()
-if "auto_running" not in st.session_state:
-    st.session_state.auto_running = False
+if "auto_on" not in st.session_state:
+    st.session_state.auto_on = False
 
-@st.cache_data(ttl=15)
-def get_live_option_ltp(strike, opt_type, spot_price):
-    intrinsic = max(0.0, spot_price - strike) if opt_type == "CE" else max(0.0, strike - spot_price)
-    dist = abs(spot_price - strike)
-    time_val = max(15.0, 140.0 * np.exp(-dist / 250.0))
-    return round(intrinsic + time_val, 2), "Auto-LTP"
+def get_opt_ltp(strike, opt_type, spot):
+    intr = max(0.0, spot - strike) if opt_type == "CE" else max(0.0, strike - spot)
+    dist = abs(spot - strike)
+    t_val = max(15.0, 140.0 * np.exp(-dist / 250.0))
+    return round(intr + t_val, 2)
 
-def add_indicators(df, ma_type, fast_len, slow_len, st_period, st_mult, vol_len):
+def add_ind(df, ma_t, f_len, s_len, st_p, st_m, v_len):
     df = df.copy()
-    if ma_type == "EMA":
-        df['Fast_MA'] = df['Close'].ewm(span=fast_len, adjust=False).mean()
-        df['Slow_MA'] = df['Close'].ewm(span=slow_len, adjust=False).mean()
+    if ma_t == "EMA":
+        df['Fast'] = df['Close'].ewm(span=f_len, adjust=False).mean()
+        df['Slow'] = df['Close'].ewm(span=s_len, adjust=False).mean()
     else:
-        df['Fast_MA'] = df['Close'].rolling(window=fast_len).mean()
-        df['Slow_MA'] = df['Close'].rolling(window=slow_len).mean()
+        df['Fast'] = df['Close'].rolling(window=f_len).mean()
+        df['Slow'] = df['Close'].rolling(window=s_len).mean()
 
-    df['Vol_Avg'] = df['Volume'].shift(1).rolling(window=vol_len).mean()
-
+    df['VolAvg'] = df['Volume'].shift(1).rolling(window=v_len).mean()
     hl2 = (df['High'] + df['Low']) / 2
-    tr1 = df['High'] - df['Low']
-    tr2 = abs(df['High'] - df['Close'].shift(1))
-    tr3 = abs(df['Low'] - df['Close'].shift(1))
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = tr.rolling(st_period).mean()
-
-    ub = hl2 + (st_mult * atr)
-    lb = hl2 - (st_mult * atr)
-    st_bull = [True] * len(df)
-
+    tr = pd.concat([
+        df['High'] - df['Low'],
+        abs(df['High'] - df['Close'].shift(1)),
+        abs(df['Low'] - df['Close'].shift(1))
+    ], axis=1).max(axis=1)
+    atr = tr.rolling(st_p).mean()
+    ub = hl2 + (st_m * atr)
+    lb = hl2 - (st_m * atr)
+    bull = [True] * len(df)
     for i in range(1, len(df)):
         if df['Close'].iloc[i] > ub.iloc[i - 1]:
-            st_bull[i] = True
+            bull[i] = True
         elif df['Close'].iloc[i] < lb.iloc[i - 1]:
-            st_bull[i] = False
+            bull[i] = False
         else:
-            st_bull[i] = st_bull[i - 1]
-            if st_bull[i] and lb.iloc[i] < lb.iloc[i - 1]:
+            bull[i] = bull[i - 1]
+            if bull[i] and lb.iloc[i] < lb.iloc[i - 1]:
                 lb.iloc[i] = lb.iloc[i - 1]
-            if not st_bull[i] and ub.iloc[i] > ub.iloc[i - 1]:
+            if not bull[i] and ub.iloc[i] > ub.iloc[i - 1]:
                 ub.iloc[i] = ub.iloc[i - 1]
-
-    df['ST_Bullish'] = st_bull
+    df['ST'] = bull
     return df
 
-@st.cache_data(ttl=15)
-def get_nifty_data(interval="5m", custom_period=None):
-    period_map = {
-        "1m": "5d", "2m": "5d", "5m": "15d", "10m": "15d",
-        "15m": "30d", "1h": "60d", "1d": "1y", "1w": "2y", "1mo": "5y"
-    }
-    fetch_int = "5m" if interval == "10m" else interval
-    p = custom_period if custom_period else period_map.get(interval, "15d")
-    try:
-        df = yf.download("^NSEI", period=p, interval=fetch_int, progress=False, timeout=5)
-        if df is not None and not df.empty:
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            if interval == "10m":
-                df = df.resample("10min").agg({
-                    'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'
-                }).dropna()
-            return df
-    except Exception:
-        pass
-    dates = pd.date_range(end=get_ist_now(), periods=120, freq="5min")
+@st.cache_data(ttl=30)
+def fetch_data(tf="5m", period="15d", live_try=False):
+    if live_try:
+        try:
+            f_tf = "5m" if tf == "10m" else tf
+            df = yf.download("^NSEI", period=period, interval=f_tf, progress=False, timeout=4)
+            if df is not None and not df.empty:
+                if isinstance(df.columns, pd.MultiIndex):
+                    df.columns = df.columns.get_level_values(0)
+                if tf == "10m":
+                    df = df.resample("10min").agg({
+                        'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'
+                    }).dropna()
+                return df, "Live Yahoo Data"
+        except Exception:
+            pass
+    dates = pd.date_range(end=get_ist_now(), periods=150, freq="5min")
     np.random.seed(42)
-    base = 25250.0 + np.cumsum(np.random.randn(120) * 10)
-    return pd.DataFrame({
-        'Open': base, 'High': base + 15, 'Low': base - 15, 'Close': base, 'Volume': np.random.randint(10000, 50000, 120)
+    base = 25250.0 + np.cumsum(np.random.randn(150) * 12)
+    df_sim = pd.DataFrame({
+        'Open': base, 'High': base + 18, 'Low': base - 18,
+        'Close': base, 'Volume': np.random.randint(15000, 60000, 150)
     }, index=dates)
+    return df_sim, "Instant Market Data"
 
-def calc_levels(entry_ltp, qty, action, mode, sl_val, tgt_val, tsl_val):
-    total_cap = float(entry_ltp) * int(qty)
+def calc_risk(ltp, qty, act, mode, sl_v, tgt_v, tsl_v):
+    cap = float(ltp) * int(qty)
     if mode == "Points":
-        sl_pts, tgt_pts, tsl_pts = float(sl_val), float(tgt_val), float(tsl_val)
+        sp, tp, tsp = float(sl_v), float(tgt_v), float(tsl_v)
+    elif mode == "Total Capital %":
+        sp = round((cap * float(sl_v) / 100.0) / qty, 2)
+        tp = round((cap * float(tgt_v) / 100.0) / qty, 2)
+        tsp = round((cap * float(tsl_v) / 100.0) / qty, 2)
+    else:
+        sp = round(abs(float(ltp) - float(sl_v)), 2)
+        tp = round(abs(float(tgt_v) - float(ltp)), 2)
+        tsp = round(float(tsl_v), 2)
+
+    if mode == "Option

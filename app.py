@@ -112,4 +112,4 @@ def get_nifty_data(interval="5m", custom_period=None):
 def calc_levels(entry_ltp, qty, action, mode, sl_val, tgt_val, tsl_val):
     total_cap = float(entry_ltp) * int(qty)
     if mode == "Points":
-        sl_pts, tgt_pts, tsl_pts = float(sl_val), float(
+        sl_pts, tgt_pts, tsl_pts = float(sl_val), float(tgt_val), float(tsl_val)

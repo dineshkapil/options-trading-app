@@ -1,191 +1,182 @@
-import os,json,sqlite3
-import pandas as pd
+import os,json,hmac
 import streamlit as st
-from engines import (MarketDataEngine as Market,RiskManagementEngine as Risk,PaperTradingEngine as Paper,PaperOrderExecutor,OrderExecutionInterface,now,open_market,parse_time,indicators,signal)
+import pandas as pd
+import core as E
+st.set_page_config(page_title='NIFTY Paper Cloud Pro',layout='wide')
+E.init()
+secret=os.getenv('APP_PASSWORD','')
+if not secret:
+ st.error('Set APP_PASSWORD environment variable before using this app.');st.stop()
+if not st.session_state.get('authenticated',False):
+ st.title('NIFTY Paper Pro | Private Login')
+ with st.form('login'):
+  pw=st.text_input('Password',type='password')
+  if st.form_submit_button('Login'):
+   if hmac.compare_digest(pw,secret):st.session_state.authenticated=True;st.rerun()
+   else:st.error('Incorrect password')
+ st.stop()
+st.title('NIFTY Options Pro | PAPER ONLY')
+st.warning('No broker orders. Option premiums are MODELLED, not actual exchange option LTP. Simulated P&L and backtest are not actual trading results.')
 
-st.set_page_config(page_title='NIFTY Paper Pro | 5 Tabs',layout='wide')
-st.title('NIFTY Options Pro: Paper Trading + Modular Engines')
-st.warning('PAPER MODE ONLY. Yahoo NIFTY spot is not an option quote. Premium and P&L are simulated. No real orders are sent.')
-DB=os.path.join(os.path.dirname(__file__),'paper_trades.sqlite3')
-def connect():
-    c=sqlite3.connect(DB,timeout=10)
-    c.execute('CREATE TABLE IF NOT EXISTS trades (id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
-    return c
-def load():
-    with connect() as c:return [json.loads(x[0]) for x in c.execute('SELECT payload FROM trades ORDER BY id')]
-def save():
-    with connect() as c:
-        for t in st.session_state.trades:c.execute('INSERT OR REPLACE INTO trades VALUES (?,?)',(t['ID'],json.dumps(t)))
 @st.cache_data(ttl=25,show_spinner=False)
-def fetch(tf,period):return Market.spot(tf,period)
-if 'trades' not in st.session_state:st.session_state.trades=load()
-if 'auto_on' not in st.session_state:st.session_state.auto_on=False
-if 'last_bar' not in st.session_state:st.session_state.last_bar=None
-executor=PaperOrderExecutor()
+def spot_data(tf='5m',period='5d'):return E.fetch(tf,period)
+try:
+ df=spot_data();spot=float(df.Close.iloc[-1]);atm=round(spot/50)*50;feed=True
+except Exception as exc:
+ spot=None;atm=25000;feed=False;st.error('Yahoo data unavailable: '+str(exc))
 
 with st.sidebar:
-    st.header('AUTO ALGO SETTINGS')
-    tf=st.selectbox('Candle timeframe',['1m','2m','5m','10m','15m','1h','1d','1w','1mo'],index=2)
-    use_ma=st.checkbox('Enable MA Cross',True);ma=st.radio('MA Type',['EMA','SMA'],horizontal=True)
-    f=st.number_input('Fast MA',2,200,20);s=st.number_input('Slow MA',5,300,50)
-    up=st.checkbox('UP Cross CE',True);down=st.checkbox('DOWN Cross PE',True)
-    use_st=st.checkbox('Enable Supertrend',True);stp=st.number_input('ST Period',2,100,10);stm=st.number_input('ST Mult',.5,10.,3.,.5)
-    use_vol=st.checkbox('Enable Volume',False);vl=st.number_input('Prev Candles',1,100,20);vm=st.number_input('Min Volume x',.5,10.,1.2,.1)
-    ef=st.text_input('Entry FROM IST','09:20');et=st.text_input('Entry TO IST','14:45')
-    xf=st.text_input('Exit FROM IST','09:20');xt=st.text_input('Square-Off IST','15:15')
-    times=[parse_time(x) for x in [ef,et,xf,xt]]
-    if any(x is None for x in times):st.error('Invalid time. Use HH:MM')
+ st.header('AUTO ALGO SETTINGS')
+ name=st.text_input('Strategy Name','My Strategy')
+ tf=st.selectbox('Candle Timeframe',['1m','2m','5m','10m','15m','1h'],index=2)
+ use_ma=st.checkbox('Enable MA Cross',True);ma=st.radio('MA Type',['EMA','SMA'],horizontal=True)
+ fast=st.number_input('Fast MA',2,200,20);slow=st.number_input('Slow MA',5,300,50)
+ use_st=st.checkbox('Enable Supertrend',True)
+ st_period=st.number_input('ST Period',2,100,10);st_mult=st.number_input('ST Mult',.5,10.,3.,.5)
+ use_vol=st.checkbox('Enable Volume',False);vol_len=st.number_input('Prev Candles',1,100,20);vol_mult=st.number_input('Min Volume x',.5,10.,1.2,.1)
+ st.subheader('Previous Day High / Low Breakout')
+ breakout=st.selectbox('Previous Day Close Condition',['None','Above Previous High','Below Previous Low'])
+ if feed:
+  previous=E.previous_levels(df,E.now())
+  if previous:
+   ph,pl,pday=previous
+   st.info(f'Previous session {pday}: High ₹{ph:,.2f} | Low ₹{pl:,.2f}')
+   st.write('Last candle close above previous high:', 'YES' if spot>ph else 'NO')
+   st.write('Last candle close below previous low:', 'YES' if spot<pl else 'NO')
+ st.subheader('Entry / Exit Time (IST)')
+ ef=st.text_input('Entry FROM','09:20');et=st.text_input('Entry TO','14:45');xt=st.text_input('Square-Off','15:15')
+ st.caption('All strategy settings are saved separately when you create a strategy.')
 
-period='5d' if tf in ('1m','2m') else ('1mo' if tf in ('5m','10m','15m') else '6mo')
-try:
-    raw=fetch(tf,period);spot=float(raw.Close.iloc[-1]);atm=round(spot/50)*50;feed_ok=True
-except Exception as e:
-    raw=None;spot=None;atm=25000;feed_ok=False;st.error('Market data unavailable: '+str(e))
+alltabs=st.tabs(['1. AUTO ALGO','2. MANUAL PAPER','3. HISTORICAL BACKTEST','4. TRADE BOOK','5. ENGINE CONTROL CENTER'])
+with alltabs[0]:
+ st.subheader('Create Independent Auto Algo')
+ direction=st.radio('Trade Side',['Both CE & PE','CE Only','PE Only'],horizontal=True)
+ allow_ce=direction!='PE Only';allow_pe=direction!='CE Only'
+ strike=st.selectbox('Strike Selection',['ATM']+[f'{a} {i}' for a in ('ITM','OTM') for i in range(1,6)]+['Custom Strike'])
+ custom=st.number_input('Custom Strike',value=int(atm),step=50)
+ qmode=st.radio('Size By',['Lots','Exact Qty'],horizontal=True)
+ lot_size=st.number_input('Paper Lot Size',1,1000,65)
+ qty=st.number_input('Lots',1,100,1)*lot_size if qmode=='Lots' else st.number_input('Exact Quantity',1,100000,65)
+ max_entries=st.number_input('Maximum Entries Per Day (per Algo)',1,100,2)
+ risk_mode=st.radio('SL / Target / TSL Mode',['Total Capital %','Points','Option Price'],horizontal=True)
+ a,b,c=st.columns(3)
+ sl=a.number_input('SL',min_value=.5,value=10. if risk_mode=='Total Capital %' else (20. if risk_mode=='Points' else 130.),step=.5)
+ target=b.number_input('Target',min_value=.5,value=25. if risk_mode=='Total Capital %' else (40. if risk_mode=='Points' else 190.),step=.5)
+ trail=c.number_input('TSL Activation / Step',min_value=0.,value=5. if risk_mode=='Total Capital %' else 10.,step=.5)
+ try:valid=all(E.parse_hm(x) for x in [ef,et,xt]) and E.parse_hm(ef)<E.parse_hm(et)<E.parse_hm(xt)
+ except ValueError:valid=False
+ if not valid:st.error('Time settings must be HH:MM, Entry FROM < Entry TO < Square-Off')
+ if st.button('CREATE NEW ALGO',type='primary',disabled=not valid):
+  cfg=dict(tf=tf,use_ma=use_ma,ma=ma,fast=fast,slow=slow,use_st=use_st,st_period=st_period,st_mult=st_mult,use_vol=use_vol,vol_len=vol_len,vol_mult=vol_mult,breakout=breakout,direction=direction,allow_ce=allow_ce,allow_pe=allow_pe,strike=strike,custom=custom,qty=qty,max_entries=max_entries,risk=dict(mode=risk_mode,sl=sl,target=target,trail=trail),entry_from=ef,entry_to=et,exit_to=xt)
+  E.create_strategy(name,cfg);st.success('Strategy created. START it below.');st.rerun()
+ st.divider()
+ st.subheader('Saved Independent Algos')
+ allstr=E.strategies()
+ if not allstr:st.info('Create your first algo above.')
+ for item in allstr:
+  cfg=json.loads(item['config']);sid=item['id']
+  with st.container(border=True):
+   st.write('**'+item['name']+'**', '🟢 RUNNING' if item['enabled'] else '⚪ STOPPED')
+   st.caption(f"{cfg['direction']} | {cfg['tf']} | Max {cfg['max_entries']} entries/day | {cfg['breakout']}")
+   with E.db() as conn:
+    used=conn.execute('SELECT COUNT(*) FROM trades WHERE strategy_id=? AND substr(entry_at,1,10)=?',(sid,E.now().date().isoformat())).fetchone()[0]
+   st.write(f'Today: {used} / {cfg["max_entries"]} entries')
+   col1,col2,col3=st.columns(3)
+   if col1.button('START ALGO',key='start'+sid,disabled=bool(item['enabled'])):E.toggle(sid,True);st.rerun()
+   if col2.button('STOP ALGO',key='stop'+sid,disabled=not bool(item['enabled'])):E.toggle(sid,False);st.rerun()
+   if col3.button('DELETE STOPPED ALGO',key='delete'+sid,disabled=bool(item['enabled'])):E.remove(sid);st.rerun()
+ st.caption('START/STOP controls are at the bottom of the Auto Algo tab. Stopping prevents new entries; open positions remain monitored.')
 
-tabs=st.tabs(['1. AUTO ALGO','2. MANUAL LIVE PAPER','3. HISTORICAL BACKTEST','4. AUTO-SAVED TRADE BOOK','5. ENGINE CONTROL CENTER'])
-with tabs[0]:
-    c1,c2=st.columns(2)
-    if c1.button('START AUTO',type='primary'):st.session_state.auto_on=True
-    if c2.button('STOP AUTO'):st.session_state.auto_on=False
-    refresh=st.checkbox('Auto Scan every 30 seconds (browser must stay open)',True)
-    strike_mode=st.selectbox('Strike Selection',['ATM']+[f'{a} {i}' for a in ('ITM','OTM') for i in range(1,6)]+['Custom Strike'])
-    custom=st.number_input('Custom Strike',value=int(atm),step=50)
-    qmode=st.radio('Size By',['Lots','Exact Qty'],horizontal=True)
-    lotsize=st.number_input('Paper lot size (editable)',1,1000,65)
-    qty=st.number_input('Lots',1,100,1)*lotsize if qmode=='Lots' else st.number_input('Total Qty',1,100000,65)
-    rm=st.radio('SL, Target, TSL Mode',['Total Capital %','Points','Option Price'],horizontal=True)
-    a,b,c=st.columns(3)
-    sl=a.number_input('SL',min_value=.5,value=10. if rm=='Total Capital %' else (20. if rm=='Points' else 130.),step=.5)
-    tg=b.number_input('Target',min_value=.5,value=25. if rm=='Total Capital %' else (40. if rm=='Points' else 190.),step=.5)
-    trail=c.number_input('TSL activation/step',min_value=0.,value=5. if rm=='Total Capital %' else 10.,step=.5)
-    def strike_for(side,base):
-        if strike_mode=='Custom Strike':return int(custom)
-        if strike_mode=='ATM':return int(base)
-        typ,n=strike_mode.split();delta=int(n)*50
-        return int(base+delta*((-1 if side=='CE' else 1) if typ=='ITM' else (1 if side=='CE' else -1)))
-    @st.fragment(run_every=30 if refresh else None)
-    def scan():
-        n=now();st.caption('Scan IST: '+n.strftime('%Y-%m-%d %H:%M:%S'))
-        try:
-            bars=fetch(tf,period);price=float(bars.Close.iloc[-1]);base=round(price/50)*50
-        except Exception as e:
-            st.error('Feed error. Auto entries/exits paused: '+str(e));return
-        st.metric('Last NIFTY Spot',f'₹{price:,.2f}');st.caption('Candle: '+str(bars.index[-1]))
-        st.info(f'Model CE ₹{Market.option_model(price,strike_for("CE",base),"CE")} | Model PE ₹{Market.option_model(price,strike_for("PE",base),"PE")}')
-        if open_market(n):
-            changed=False
-            for t in st.session_state.trades:
-                if t['Status']!='OPEN':continue
-                parts=t['Instrument'].split();p=Market.option_model(price,int(parts[1]),parts[2])
-                square=all(times) and n.time()>=times[2] and n.time()>=times[3]
-                changed=Risk.mark(t,p,n,force=square) or changed
-            if changed:save()
-        if not st.session_state.auto_on:st.info('AUTO OFF; open positions still monitored during market hours.');return
-        if not (all(times) and open_market(n) and times[0]<=n.time()<=times[1]):st.info('Entry window closed.');return
-        if tf in ('1d','1w','1mo'):st.warning('Use intraday timeframe for auto entry.');return
-        if any(t['Status']=='OPEN' and t['Mode']=='AUTO' for t in st.session_state.trades):return
-        d=indicators(bars.iloc[:-1],ma,f,s,stp,stm,vl)
-        side=signal(d,use_ma,use_st,use_vol,up,down,vm)
-        key=(tf,str(d.index[-1]))
-        if side and st.session_state.last_bar!=key:
-            strike=strike_for(side,base);price_option=Market.option_model(price,strike,side)
-            try:t=Paper.create('AUTO','BUY',strike,side,qty,price_option,rm,sl,tg,trail,'Auto paper signal',n)
-            except ValueError as e:st.error(str(e));return
-            executor.place_order(t);st.session_state.trades.append(t);save();st.session_state.last_bar=key
-            st.success('Paper entry: '+t['Instrument'])
-        else:st.caption('No new eligible closed-candle signal.')
-    scan()
-    if st.button('Refresh Market Data Now'):fetch.clear();st.rerun()
+with alltabs[1]:
+ st.subheader('Manual Entry | Automatic SL, Target & TSL')
+ side=st.selectbox('Option Type',['CE','PE']);action=st.selectbox('Action',['BUY','SELL'])
+ custom_on=st.checkbox('Type Custom Strike')
+ ms=st.number_input('Manual Strike',value=int(atm),step=50) if custom_on else st.selectbox('ATM ±5',[int(atm+i*50) for i in range(-5,6)],index=5)
+ mqmode=st.radio('Manual Size By',['Lots','Qty'],horizontal=True)
+ mq=st.number_input('Manual Lots',1,100,1)*lot_size if mqmode=='Lots' else st.number_input('Manual Qty',1,100000,65)
+ suggested=E.model_price(spot,ms,side) if feed else 150.
+ price=st.number_input('Manual Entry Premium ₹',min_value=.5,value=float(suggested),step=.5)
+ m_mode=st.radio('Manual Risk Mode',['Total Capital %','Points','Option Price'],horizontal=True)
+ a,b,c=st.columns(3)
+ m_sl=a.number_input('Manual SL',min_value=.5,value=10. if m_mode=='Total Capital %' else (20. if m_mode=='Points' else max(.5,price-20) if action=='BUY' else price+20),key='msl')
+ m_tg=b.number_input('Manual Target',min_value=.5,value=25. if m_mode=='Total Capital %' else (40. if m_mode=='Points' else price+40 if action=='BUY' else max(.5,price-40)),key='mtg')
+ m_ts=c.number_input('Manual TSL',min_value=0.,value=5. if m_mode=='Total Capital %' else 10.,key='mts')
+ risk=dict(mode=m_mode,sl=m_sl,target=m_tg,trail=m_ts)
+ try:
+  slp,tgp,_,_=E.levels(price,action,m_mode,m_sl,m_tg,m_ts)
+  st.info(f'Capital ₹{price*mq:,.2f} | SL ₹{slp} | Target ₹{tgp}')
+  if st.button('PLACE MANUAL PAPER ENTRY',type='primary'):
+   E.entry_trade(None,'MANUAL',spot or 0,ms,side,action,mq,risk,manual_price=price);st.success('Manual paper entry saved; worker monitors SL/Target/TSL.');st.rerun()
+ except ValueError as exc:st.error(str(exc))
+ st.subheader('Open Paper Positions')
+ for tr in E.trades():
+  if tr['status']!='OPEN':continue
+  with st.container(border=True):
+   st.write(tr['mode'],tr['instrument'],tr['action'],'Entry:',tr['entry'],'SL:',tr['sl'],'Target:',tr['target'])
+   exitp=st.number_input('Manual Exit Premium',min_value=.5,value=float(tr['price']),key='exit'+tr['id'])
+   if st.button('EXIT PAPER POSITION',key='close'+tr['id']):E.manual_exit(tr['id'],exitp);st.rerun()
+ st.divider()
+ st.link_button('Zerodha Kite','https://kite.zerodha.com/')
+ st.link_button('Dhan Web','https://web.dhan.co/')
+ st.link_button('Angel One','https://www.angelone.in/')
+ st.caption('External links only. No account connection or real order placement.')
 
-with tabs[1]:
-    st.subheader('Manual Paper Trade')
-    manual_custom=st.checkbox('Type Custom Strike')
-    if manual_custom:ms=st.number_input('Any Strike',value=int(atm),step=50)
-    else:ms=st.selectbox('ATM ±5 Strikes',[int(atm+i*50) for i in range(-5,6)],index=5)
-    side=st.selectbox('Option Type',['CE','PE']);action=st.selectbox('Action',['BUY','SELL'])
-    mqmode=st.radio('Manual Size By',['Lots','Qty'],horizontal=True)
-    mq=st.number_input('Manual Lots',1,100,1)*lotsize if mqmode=='Lots' else st.number_input('Manual Qty',1,100000,65)
-    suggested=Market.option_model(spot,ms,side) if feed_ok else 150.
-    entry=st.number_input('Manual Entry Premium ₹',min_value=.5,value=float(suggested),step=.5)
-    mode=st.radio('Manual Risk Mode',['Total Capital %','Points','Option Price'],horizontal=True)
-    a,b,c=st.columns(3)
-    msl=a.number_input('Manual SL',min_value=.5,value=10. if mode=='Total Capital %' else (20. if mode=='Points' else max(.5,entry-20) if action=='BUY' else entry+20),key='manual_sl')
-    mtg=b.number_input('Manual Target',min_value=.5,value=25. if mode=='Total Capital %' else (40. if mode=='Points' else entry+40 if action=='BUY' else max(.5,entry-40)),key='manual_target')
-    mts=c.number_input('Manual TSL',min_value=0.,value=5. if mode=='Total Capital %' else 10.,key='manual_tsl')
-    try:
-        stop,target,_,_=Risk.levels(entry,action,mode,msl,mtg,mts)
-        st.info(f'Capital ₹{entry*mq:,.2f} | SL ₹{stop} | Target ₹{target}')
-        if st.button('PLACE MANUAL PAPER ORDER',type='primary'):
-            t=Paper.create('MANUAL',action,ms,side,mq,entry,mode,msl,mtg,mts,'Manual paper entry')
-            executor.place_order(t);st.session_state.trades.append(t);save();st.rerun()
-    except ValueError as e:st.error(str(e))
-    st.link_button('OPEN ZERODHA KITE WEBSITE (external, no order connection)','https://kite.zerodha.com/')
-    st.subheader('Active Open Positions / Instant Exit')
-    for t in st.session_state.trades:
-        if t['Status']!='OPEN':continue
-        with st.container(border=True):
-            st.write(t['Mode'],t['Instrument'],t['Action'],'Entry',t['Entry LTP'],'SL',t['SL'],'Target',t['Target'])
-            ex=st.number_input('Manual Exit LTP',min_value=.5,value=float(t['Exit LTP']),key='exit'+t['ID'])
-            if st.button('SELL TO EXIT' if t['Action']=='BUY' else 'BUY TO EXIT',key='close'+t['ID']):
-                Risk.mark(t,ex,force=True);save();st.rerun()
+with alltabs[2]:
+ st.subheader('Historical Model Backtest')
+ st.caption('Illustrative option model using candle-close marks. No actual option quotes or intrabar SL fills.')
+ period=st.selectbox('Historical Days',['5d','1mo','3mo','6mo','1y'])
+ btf=st.selectbox('Backtest Timeframe',['5m','15m','1h','1d'])
+ if st.button('RUN HISTORICAL BACKTEST'):
+  try:
+   hist=spot_data(btf,period)
+   cfg=dict(tf=btf,use_ma=use_ma,ma=ma,fast=fast,slow=slow,use_st=use_st,st_period=st_period,st_mult=st_mult,use_vol=use_vol,vol_len=vol_len,vol_mult=vol_mult,allow_ce=allow_ce,allow_pe=allow_pe)
+   d=E.indicators(hist,cfg);rows=[];position=None
+   for i in range(max(fast,slow,st_period,vol_len)+2,len(d)-1):
+    r=d.iloc[i];stamp=d.index[i]
+    if position:
+     p=E.model_price(float(r.Close),position['strike'],position['side'])
+     # Model exit only at candle close, not real OHLC option fills.
+     entry=position['entry'];buy=True
+     high=max(position['high'],p);position['high']=high
+     step=position['step'];dist=position['dist']
+     if step>0 and high-entry>=step:position['sl']=max(position['sl'],entry-dist+int((high-entry)/step)*step)
+     reason='SL' if p<=position['sl'] else ('TARGET' if p>=position['target'] else ('TIME' if btf!='1d' and stamp.time()>=E.parse_hm(xt) else ''))
+     if reason:
+      rows.append(dict(Entry=position['date'],Exit=str(stamp),Side=position['side'],Strike=position['strike'],PremiumEntry=entry,PremiumExit=p,NetPnL=round((p-entry)*qty-80,2),Reason=reason));position=None
+    if position is None and (btf=='1d' or E.parse_hm(ef)<=stamp.time()<=E.parse_hm(et)):
+     sg=E.signal(d.iloc[:i+1],cfg)
+     if sg and (direction=='Both CE & PE' or (direction=='CE Only' and sg=='CE') or (direction=='PE Only' and sg=='PE')):
+      s=E.strike_for(float(r.Close),sg,strike,custom);entry=E.model_price(float(r.Close),s,sg)
+      try:stop,targ,dist,step=E.levels(entry,'BUY',risk_mode,sl,target,trail)
+      except ValueError:continue
+      position=dict(side=sg,strike=s,entry=entry,sl=stop,target=targ,dist=dist,step=step,high=entry,date=str(stamp))
+   if rows:
+    result=pd.DataFrame(rows);st.metric('Trades',len(result));st.metric('Win Rate',f"{100*(result.NetPnL>0).mean():.1f}%");st.metric('Model P&L',f"₹{result.NetPnL.sum():,.2f}");st.dataframe(result,use_container_width=True)
+   else:st.info('No closed trades found.')
+  except Exception as exc:st.error(str(exc))
 
-with tabs[2]:
-    st.subheader('Historical Backtest | Illustrative Option Premium')
-    days=st.selectbox('Historical Days',['5d','1mo','3mo','6mo','1y'],index=1)
-    btf=st.selectbox('Backtest Timeframe',['5m','15m','1h','1d'])
-    if st.button('RUN HISTORICAL BACKTEST NOW',type='primary'):
-        try:
-            hist=fetch(btf,days);d=indicators(hist,ma,f,s,stp,stm,vl)
-            results=[];position=None
-            for i in range(max(f,s,stp,vl)+2,len(d)-1):
-                row=d.iloc[i];stamp=d.index[i];clock=stamp.time()
-                if position:
-                    p=Market.option_model(float(row.Close),position['strike'],position['side'])
-                    force=bool(all(times) and btf!='1d' and clock>=times[3])
-                    Risk.mark(position['trade'],p,stamp.to_pydatetime(),force=force)
-                    if position['trade']['Status']=='CLOSED':results.append(position['trade'].copy());position=None
-                if position is None and (btf=='1d' or (all(times) and times[0]<=clock<=times[1])):
-                    side=signal(d.iloc[:i+1],use_ma,use_st,use_vol,up,down,vm)
-                    if side:
-                        sp=float(row.Close);strike=strike_for(side,round(sp/50)*50)
-                        try:t=Paper.create('BACKTEST','BUY',strike,side,qty,Market.option_model(sp,strike,side),rm,sl,tg,trail,'Backtest',stamp.to_pydatetime())
-                        except ValueError:continue
-                        position={'trade':t,'strike':strike,'side':side}
-            if results:
-                df=pd.DataFrame(results)
-                c1,c2,c3=st.columns(3)
-                c1.metric('Trades',len(df));c2.metric('Win Rate',f"{100*(df['Net PnL']>0).mean():.1f}%")
-                c3.metric('Model Net P&L',f"₹{df['Net PnL'].sum():,.2f}")
-                st.dataframe(df,use_container_width=True)
-            else:st.info('No closed signals found.')
-            st.caption('Close-only model; not real option candles. Intraday requests beyond Yahoo retention may fail.')
-        except Exception as e:st.error('Backtest failed: '+str(e))
+with alltabs[3]:
+ st.subheader('Auto-Saved Paper Trade Book')
+ rows=E.trades()
+ if rows:
+  tdf=pd.DataFrame(rows);st.metric('Model Net P&L (open + closed)',f"₹{tdf.pnl.sum():,.2f}")
+  st.dataframe(tdf,use_container_width=True)
+  st.download_button('Download CSV Backup',tdf.to_csv(index=False).encode(),file_name='nifty_paper_trades.csv',mime='text/csv')
+ else:st.info('No paper trades yet.')
 
-with tabs[3]:
-    st.subheader('Permanent Paper Trade Book (SQLite)')
-    if st.session_state.trades:
-        df=pd.DataFrame(st.session_state.trades)
-        st.metric('Net Paper P&L (open + closed)',f"₹{df['Net PnL'].sum():,.2f}")
-        st.dataframe(df,use_container_width=True)
-        st.download_button('Download Backup CSV',df.to_csv(index=False).encode(),file_name='nifty_paper_trades.csv',mime='text/csv')
-        if st.checkbox('Confirm delete all paper history') and st.button('Clear All History'):
-            with connect() as c:c.execute('DELETE FROM trades')
-            st.session_state.trades=[];st.rerun()
-    else:st.info('No paper trades yet.')
-
-with tabs[4]:
-    st.subheader('Engine Control Center | Future API Architecture')
-    st.success('ACTIVE MODE: PAPER ONLY | Live broker execution disabled')
-    st.write('**1. Paper Trading Engine:** simulated entries and saved trades, `PaperTradingEngine`.')
-    st.write('**2. Market Data Engine:** Yahoo NIFTY spot + clearly labelled option premium model, `MarketDataEngine`.')
-    st.write('**3. Order Execution Interface:** `OrderExecutionInterface` and `PaperOrderExecutor`; no broker credentials or real-order methods.')
-    st.write('**4. Risk Management Engine:** SL, target, BUY/SELL TSL and square-off checks, `RiskManagementEngine`.')
-    st.divider()
-    st.metric('Open paper positions',sum(t['Status']=='OPEN' for t in st.session_state.trades))
-    st.metric('Total paper positions',len(st.session_state.trades))
-    st.write('Auto engine:', 'ON' if st.session_state.auto_on else 'OFF')
-    st.write('Market data:', 'Available' if feed_ok else 'Unavailable')
-    st.write('Current mode: PAPER (locked)')
-    st.info('A future real broker adapter needs separate authentication, real option quotes, order confirmation, reconciliation, idempotency, exchange holidays and emergency stop. This tab does not enable real trading.')
-    if st.button('TEST PAPER ORDER INTERFACE'):
-        st.json(executor.get_order_status('DEMO-ONLY'))
+with alltabs[4]:
+ st.subheader('Engine Control Center')
+ st.success('PAPER EXECUTION ONLY. Future API integration is not enabled.')
+ st.write('**Paper Trading Engine:** persistent paper positions and per-strategy limits.')
+ st.write('**Market Data Engine:** Yahoo NIFTY spot, previous session levels, model premium.')
+ st.write('**Order Execution Interface:** simulated SQLite orders only; no broker API.')
+ st.write('**Risk Management Engine:** automatic SL/Target/TSL and square-off.')
+ st.metric('Running Algos',sum(bool(x['enabled']) for x in E.strategies()))
+ st.metric('Open Positions',sum(x['status']=='OPEN' for x in E.trades()))
+ st.write('Worker last heartbeat:',E.getstate('heartbeat','Not started'))
+ st.write('Worker status:',E.getstate('worker_status','Not started'))
+ st.write('Last spot:',E.getstate('spot','Unavailable'))
+ st.caption('Worker is a separate server process. Screen/browser can be off if the cloud service stays running. Market data outages and server restarts can interrupt scans.')
+ if st.button('↻ Refresh Market Data Now'):
+  spot_data.clear();st.rerun()
+ if st.button('Logout'):st.session_state.authenticated=False;st.rerun()
